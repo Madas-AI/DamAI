@@ -19,7 +19,9 @@ class Checkout:
 class State:
     lang: str = "ru"
     people: int | None = None
-    budget: int | None = None
+    kids: int = 0                                         # сколько из них детей
+    budget: int | None = None                             # общий лимит на всех
+    per_person: int | None = None                         # если лимит назван на гостя: общий пересчитывается при смене людей
     no_budget: bool = False
     spice: str | None = None
     restaurants: list[str] = field(default_factory=list)

@@ -50,7 +50,7 @@ class Engine:
 
     def session_view(self, s: State) -> dict:
         q = self.pricing.quote(s.cart, s.checkout.method, s.checkout.zone)
-        return {"lang": s.lang, "people": s.people, "budget": s.budget, "spice": s.spice, "allergies": s.allergies, "cart": q, "limit": self.talk._limit(s.cart), "issues": self._issues(s), "method": s.checkout.method,
+        return {"lang": s.lang, "people": s.people, "kids": s.kids, "budget": s.budget, "per_person": s.per_person, "spice": s.spice, "allergies": s.allergies, "cart": q, "limit": self.talk._limit(s.cart), "issues": self._issues(s), "method": s.checkout.method,
                 "zone": s.checkout.zone, "suggestion": self._suggestion(s), "now_override": s.now_override, "now": self.talk.now.isoformat(), "orders": s.orders}
 
     def _issues(self, s: State) -> dict[str, dict]:

@@ -121,6 +121,7 @@ def test_new_rows_fit_every_width(ui, width, theme):
     assert not u.overflow()
     for x in ("беру первый", "да", "доставка"):
         u.say(x)
+    p.wait_for_timeout(600)                                  # панель корзины выезжает справа: меряем конечное положение, а не кадр анимации
     assert not u.overflow()
     u.say("у меня аллергия на сою")
     if width < 1280:

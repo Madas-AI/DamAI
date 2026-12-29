@@ -31,6 +31,7 @@ SIGNATURE = {
 @dataclass
 class Request:
     people: int = 1
+    kids: int = 0                                        # столько порций из people берём из детского меню
     budget: int | None = None
     spice: str | None = None
     restaurants: list[str] = field(default_factory=list)
@@ -199,8 +200,32 @@ class Recommender:
     def units(self, name: str, r: Request) -> list[Dish]:
         return [d for d in self.c.by_restaurant[name] if self.is_unit(d, r) and self.matches(d, r) and self.allowed(d, r)]
 
+    def kids_pool(self, name: str, r: Request) -> list[Dish]:
+        """Детское меню ресторана с учётом ограничений. Предмет запроса («плов») на него не распространяется."""
+        return [d for d in self.c.by_restaurant[name] if d.kind == "kids" and self.allowed(d, r) and not (r.spice == "none" and d.heat == "tangy")]
+
+    def _adults(self, r: Request, **kw) -> Request:
+        return Request(**{**r.__dict__, "people": r.people - r.kids, "kids": 0, **kw})
+
+    def _cheapest_mixed(self, r: Request, names: list[str]) -> Option | None:
+        """То же для компании с детьми: взрослым обычные порции, детям детские, всё из одного ресторана."""
+        best, low = None, 0
+        for n in names:
+            grown = self.cheapest(self._adults(r, budget=None), [n])
+            pool = self.kids_pool(n, r)
+            if not grown or not pool:
+                continue
+            kid = min(pool, key=lambda d: (d.price, d.id))
+            lines = {**grown.lines, kid.id: r.kids}
+            cost = self._cost(lines, r)
+            if best is None or cost < low:
+                best, low = Option(n, lines, self.pricing.total(lines), 0, r.people), cost
+        return best
+
     def cheapest(self, r: Request, names: list[str]) -> Option | None:
         """Самый недорогой способ накормить всех: по одной порции на человека или большое блюдо. С учётом доставки, если она выбрана."""
+        if r.kids:
+            return self._cheapest_mixed(r, names)
         best, low = None, 0
         for n in names:
             for d in self.units(n, r):
@@ -211,7 +236,42 @@ class Recommender:
         return best
 
     # ---------------------------------------------------------------- сборка набора
-    def compose(self, name: str, r: Request) -> list[Option]:
+    def _compose_mixed(self, name: str, r: Request) -> list[Option]:
+        """Компания с детьми: сочетаем варианты для взрослых с одним-двумя детскими блюдами, лимит проверяем на весь заказ."""
+        pool = sorted(self.kids_pool(name, r), key=lambda d: (d.price, d.id))[:8]
+        if not pool:
+            return []
+        cap = min(x for x in (r.budget, r.price_cap, 10 ** 9) if x is not None)
+        typical = pool[len(pool) // 2].price * r.kids
+        grown_units = sorted(d.price for d in self.units(name, r) if d.serves == 1) or [0]
+        middle = grown_units[len(grown_units) // 2] * (r.people - r.kids)
+        goal = r.price_goal or (min(cap * 0.84, (middle + typical) * 1.9) if cap < 10 ** 9 else (middle + typical) * 0.95)
+        grown = self.compose(name, self._adults(r, budget=None, price_cap=None, avoid_sets=set(), price_goal=max(int(goal - typical), 500)), share=False)
+        grown = list({o.key: o for o in grown[:40] + sorted(grown, key=lambda o: o.total)[:10]}.values())
+        out: dict[str, Option] = {}
+        for k in (1, 2) if r.kids > 1 else (1,):
+            for combo in combinations(pool, k):
+                q, extra = divmod(r.kids, k)
+                small = {d.id: q + (1 if i < extra else 0) for i, d in enumerate(combo)}
+                liked = sum(self.quality(d, r) for d in combo) / k + (0.1 if k > 1 else 0)
+                for g in grown:
+                    lines = {**g.lines, **small}
+                    if self._cost(lines, r) > cap:
+                        continue
+                    total = self.pricing.total(lines)
+                    o = Option(name, lines, total, round(g.score + liked - min(1.5, abs(total - goal) / max(goal, 1)) * 0.9, 4), g.serves + r.kids, g.note)
+                    if o.key in r.avoid_sets:
+                        o.score -= 1.0
+                    out[o.key] = o
+        options = sorted(out.values(), key=lambda o: (-o.score, o.total, o.key))
+        for o in options[:3]:
+            if r.people >= 5 and not r.price_cap:
+                self._share(o, r, cap)
+        return options
+
+    def compose(self, name: str, r: Request, share: bool = True) -> list[Option]:
+        if r.kids:
+            return self._compose_mixed(name, r)
         n = max(1, r.people)
         cap = min(x for x in (r.budget, r.price_cap, 10 ** 9) if x is not None)
         units = self.units(name, r)
@@ -272,7 +332,7 @@ class Recommender:
                         push({d.id: q, s.id: rest}, 0.06, n, "group")
         options = sorted(out.values(), key=lambda o: (-o.score, o.total, o.key))
         for o in options[:3]:
-            if company and not r.price_cap:
+            if share and company and not r.price_cap:
                 self._share(o, r, cap)
         return options
 
@@ -328,7 +388,7 @@ class Recommender:
         r2 = Request(**{**r.__dict__, "tags": [], "proteins": [], "ingredients": [], "cuisines": [], "mood": None})
         veg = [d for d in self.units(o.restaurant, r2) if d.vegetarian in ok and d.serves == 1]
         while need > 0 and veg:
-            donors = [i for i in o.lines if self.c.dishes[i].meal and self.c.dishes[i].vegetarian not in ok and self.c.dishes[i].serves == 1]
+            donors = [i for i in o.lines if not (r.kids and self.c.dishes[i].kind == "kids") and self.c.dishes[i].meal and self.c.dishes[i].vegetarian not in ok and self.c.dishes[i].serves == 1]
             if not donors:
                 return False
             i = max(donors, key=lambda x: o.lines[x])
