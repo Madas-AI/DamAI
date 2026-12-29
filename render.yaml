@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: damai
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: AI_PROVIDER
+        value: rules
+      - key: WHATSAPP_ENABLED
+        value: "0"
