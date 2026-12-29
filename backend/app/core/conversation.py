@@ -182,7 +182,13 @@ class Conversation:
     # =================================================================== маршрутизация
     def _route(self, it: Intent, prefix: str) -> Reply:
         s, a = self.s, it.acts
-        for step in (self._time_consent, self._conflict_answer, self._widen_answer, self._pick_answer, self._over_answer, self._upsell_answer, self._cart_edits, self._info, self._confirm_answer, self._spice_followup,
+        if it.change is not None or it.group_conflict or it.kids_gone or it.adults_gone or s.pending == "group" and not (it.topic or it.lines):
+            if s.pending == "group" and not (it.people or it.group_conflict or it.group_options):
+                a -= {"yes", "yes_plus", "checkout"}             # «да» не отвечает на вопрос о числе гостей
+                if s.people is None or not it.constraint:
+                    return self._ask_group_again()
+            return self._food(it)                                # уточнение состава важнее вопроса, который был задан до него
+        for step in (self._time_consent, self._addon_answer, self._conflict_answer, self._widen_answer, self._pick_answer, self._over_answer, self._upsell_answer, self._cart_edits, self._info, self._confirm_answer, self._spice_followup,
                      self._checkout_input, self._take_option):
             if (reply := step(it)) is not None:
                 return reply
@@ -711,22 +717,142 @@ class Conversation:
                 it.people = s.people
             elif not it.people and (it.kids == 0 or "no" in it.acts):
                 it.kids, it.people = 0, s.people
+        if s.pending == "group" and it.people and it.kids is None and s.pending_data.get("kids"):
+            k = s.pending_data["kids"]                           # назвали только общее число: дети известны из первой фразы
+            it.kids, it.kids_unknown = (k, False) if k < it.people else (0, True)
+            return
         if s.pending == "group" and not it.people and (options := s.pending_data.get("options")):
             if re.search(r"\bеще\b|плюс|отдельно|кроме|косымша|болек", it.text):
                 it.people = options[1]
             elif re.search(r"включая|вместе|всего|вход|барлыг|бирге", it.text):
                 it.people = options[0]
+        self.changed = ""
+        known = s.people is not None and s.pending not in {"people", "group", "kids"}
+        if known and not it.change and not it.group_firm and s.kids and (it.group_only or it.kids and not it.people or re.search(r"\bодному (?:ребенку|малышу|из детей)\b", it.text)):
+            it.people = it.kids = it.group_only = None           # «один ребёнок не ест рыбу» — не новый состав
+        if it.group_only and known and not it.change:            # названа одна подгруппа: вторую сохраняем
+            grown, n = s.people - s.kids, it.people or 0
+            if it.group_only == "adults" and s.kids:
+                it.people, it.kids = n + s.kids, s.kids
+            elif it.group_only == "kids" and s.kids and grown:
+                it.people = grown + n
+            elif it.group_only == "kids" and not s.kids and n < s.people:
+                it.people = s.people                             # «нас четверо» — «двое детей»: дети входят в четверых
+            elif it.group_only == "kids" and not s.kids:
+                it.people, it.group_options = None, [s.people, s.people + n]
+        if it.change is not None or it.adults_gone or it.kids_gone and not it.people:
+            self._change_group(it)
         if it.one_head and not (it.people or it.people_add or it.kids) and (s.people or 1) == 1:
             it.people = 1                                        # «ужин на одного до 3000»; если гостей уже несколько, это лимит на каждого
         if it.people_add and not it.people:
             it.kids = (s.kids if s.people else 0) + it.kids_add
             it.people = max(1, (s.people or 0) + it.people_add)
-        if it.kids_gone:
-            if not it.people and s.people and s.kids:
-                it.people = max(1, s.people - s.kids)
+        if it.kids_gone and not it.group_conflict:
             it.kids = 0
+        if it.people and it.kids is None and known and it.people > 1 and s.kids >= it.people and re.search(r"\b(?:нас|теперь|будет|станет|остал\w*|остан\w*|мы|биз|енди|болам\w*)\b|(?:еу|из|уз)мы?и?з\b", it.text):
+            it.kids, it.kids_unknown = 0, True                   # «нас теперь двое», а детей было двое: спрашиваем, а не угадываем
+            return
+        if (it.change is not None or it.kids_gone or it.group_only) and it.people and s.people and not it.group_conflict:
+            self.changed = self._group_text(it.people, it.kids or 0)
         if s.kids:
             it.kids_unknown = False
+
+    def _group_text(self, people: int, kids: int) -> str:
+        """Состав вслух, чтобы гость сразу заметил ошибку."""
+        return self.t(f"Записал: гостей {people}" + (f", из них детей {kids}." if kids else "."), f"Жазып алдым: барлығы {people} адам" + (f", оның ішінде {kids} бала." if kids else "."))
+
+    def _change_group(self, it: Intent) -> None:
+        """Применяем изменение к известному составу. Взрослых и детей считаем отдельно, невозможное не выполняем, а уточняем."""
+        s, d = self.s, it.change or {"kids": 0, "adults": 0, "any": 0, "veg": 0}
+        if s.people is None:                                     # менять пока нечего
+            if min(d.values()) < 0 or it.kids_gone or it.adults_gone or s.pending == "group":
+                it.people, it.kids, it.kids_gone, it.group_conflict = None, None, False, True
+            elif not it.people:
+                it.people, it.kids = sum(d.values()), max(0, d["kids"])
+            return
+        grown, kids = s.people - s.kids, s.kids
+        kids = 0 if it.kids_gone else kids + d["kids"]
+        grown = 0 if it.adults_gone else grown + d["adults"] + d["any"] + d["veg"]
+        if not s.kids and d["kids"] < 0:                         # о детях раньше не говорили, но число гостей известно
+            kids, grown = 0, grown + d["kids"]
+        if it.people:                                            # вместе с изменением назван новый итог
+            kids = it.kids if it.kids is not None else kids
+            grown = it.people - kids
+        if grown < 0 or kids < 0 or grown + kids < 1:
+            it.people, it.kids, it.kids_gone, it.group_conflict = None, None, False, True
+            return
+        it.people, it.kids = grown + kids, kids
+        if d["veg"]:
+            it.veg_guests = max(0, s.veg_guests + d["veg"])
+
+    def _cart_after_change(self) -> Reply:
+        """Корзину собрал гость: сами её не трогаем, а говорим, скольких порций не хватает или сколько лишних."""
+        s = self.s
+        eat = [(self.c.dishes[i], q) for i, q in s.cart.items() if self.c.dishes[i].meal]
+        have, small = sum(d.serves * q for d, q in eat), sum(q for d, q in eat if d.kind == "kids")
+        text = self._limit_lead() + self.t(f"Корзину не менял: {self._names(s.cart)}. ", f"Себетті өзгерткен жоқпын: {self._names(s.cart)}. ") + self._sum(s.cart)
+        b = self._limit(s.cart)
+        if b["over"]:
+            text += " " + self._over_text(b)
+        s.draft, s.pending, s.pending_data = [], None, {k: v for k, v in s.pending_data.items() if k == "day"}
+        done = ("Оформить заказ", "Тапсырысты рәсімдеу")
+        if have > s.people:
+            extra = next((d for d, _ in reversed(eat) if d.kind == "kids" and small > s.kids), None) or next((d for d, _ in reversed(eat) if d.serves == 1 and (d.kind != "kids" or small > s.kids)), None)
+            text += " " + self.t(f"Порций в ней больше, чем гостей, на {have - s.people}. Если лишнее не нужно, напишите, что убрать.", f"Порция қонақтардан {have - s.people} артық. Керек болмаса, нені алып тастау керегін жазыңыз.")
+            quick = [(f"Убери один {quoted(extra)}", f"Бір {quoted(extra)} алып таста")] if extra else []
+            return self.r(text, [self._summary()], self.q(*quick, done))
+        missing = s.people - have
+        if missing <= 0:
+            return self.r(text + " " + self.t("Порций хватает на всех.", "Порция бәріне жетеді."), [self._summary()], self.q(done))
+        text += " " + self.t(f"Не хватает порций: {missing}.", f"Порция жетпейді: {missing}.")
+        extra = self._missing_portions(missing, min(missing, max(0, s.kids - small)))
+        if not extra:
+            return self.r(text + " " + self.t("Добавить их в рамках лимита не получается. Можно увеличить бюджет или выбрать блюдо подешевле.", "Лимит шегінде қосу мүмкін емес. Бюджетті көтеруге немесе арзанырақ тағам таңдауға болады."),
+                          [self._summary()], self.q(("Изменить бюджет", "Бюджетті өзгерт"), done))
+        s.draft = [{"restaurant": extra.restaurant, "lines": extra.lines, "total": extra.total, "addon": missing}]
+        self._remember([self.c.dishes[i] for i in extra.lines])
+        s.pending = "addon"
+        total = self._limit(self._plus(extra.lines))["spent"]
+        text += " " + self.t(f"Могу добавить: {self._names(extra.lines)} за {money(extra.total)}, вместе будет {money(total)}. Добавить?", f"Қоса аламын: {self._names(extra.lines)}, {money(extra.total)}, барлығы {money(total)} болады. Қосайын ба?")
+        return self.r(text, [self._sets(self._request())], self.q(("Да, добавить", "Иә, қос"), done))
+
+    def _plus(self, lines: dict[str, int]) -> dict[str, int]:
+        cart = self.s.cart
+        return {**cart, **{i: cart.get(i, 0) + q for i, q in lines.items()}}
+
+    def _addon_answer(self, it: Intent) -> Reply | None:
+        """Ответ на «Могу добавить недостающую порцию». «Оформить заказ» согласием на добавку не считаем."""
+        s, a = self.s, it.acts
+        if s.pending != "addon":
+            return None
+        only = not (it.topic or it.constraint or it.lines or it.time or it.method or it.payment)
+        if s.draft and only and "checkout" not in a and (a & {"yes", "yes_plus", "add"} or "take" in a or it.option == 1):
+            return self.adopt(0, it)
+        s.draft, s.pending = [], None
+        if "no" in a and only:
+            return self.r(self.t("Хорошо, корзину оставил как есть. ", "Жақсы, себетті сол күйі қалдырдым. ") + self._sum(s.cart), [self._summary()], self.q(("Оформить заказ", "Тапсырысты рәсімдеу")))
+        return None
+
+    def _missing_portions(self, people: int, kids: int):
+        """Недостающие порции из ресторана корзины, чтобы весь заказ остался в лимите. Ничего не добавляем, только предлагаем."""
+        s = self.s
+        for n in dict.fromkeys(self.c.dishes[i].restaurant for i in s.cart):
+            r = self._bare(restaurants=[n], people=people, at=datetime.fromisoformat(s.checkout.time) if s.checkout.time else None)
+            if kids and self.rec.kids_pool(n, r):
+                r.kids, r.diets = (0, [*r.diets, "kids"]) if kids >= people else (kids, r.diets)
+            options = self.rec.compose(n, r, share=False)
+            for o in options[:40] + sorted(options, key=lambda o: o.total)[:10]:
+                if not self._limit(self._plus(o.lines))["over"]:
+                    return o
+        return None
+
+    def _limit_lead(self) -> str:
+        s = self.s
+        if s.per_person and s.budget and (s.people or 1) > 1:
+            return self.t(f"Считаю общий лимит: {money(s.per_person)} × {s.people} = {money(s.budget)}. ", f"Жалпы лимит: {money(s.per_person)} × {s.people} = {money(s.budget)}. ")
+        if s.budget and not s.no_budget:
+            return self.t(f"Общий бюджет {money(s.budget)}. ", f"Жалпы бюджет {money(s.budget)}. ")
+        return ""
 
     def _set_budget(self, it: Intent) -> None:
         s = self.s
@@ -734,13 +860,31 @@ class Conversation:
         s.budget = it.budget * (s.people or 1) if it.budget_per_person else it.budget
         s.no_budget, s.agreed = False, 0
 
+    def _ask_group_again(self) -> Reply:
+        data = self.s.pending_data
+        return self.r(self.t("Напишите числом, пожалуйста: сколько вас всего и сколько из них детей?", "Санмен жазыңызшы: барлығы нешеусіз және оның нешеуі бала?"),
+                      quick=self.q(*((f"Всего {n}", f"Барлығы {n}") for n in data["options"])) if data.get("options") else [])
+
     def _group_question(self, it: Intent) -> Reply | None:
         """Один вопрос, если размер компании или число детей можно понять по-разному."""
         s = self.s
+        if it.group_conflict:
+            s.draft = []                                         # до ответа не предлагаем ничего, и «да» не добавит старый набор
+            if it.group_options:                                 # «нас 4, из них 5 детей»
+                a, k = it.group_options
+                s.pending, s.pending_data = "group", {"kids": k}
+                return self.r(self.t(f"Не сходится: гостей {a}, а детей {k}. Сколько вас всего и сколько из них детей?", f"Сан сәйкес емес: барлығы {a} адам, ал бала {k}. Барлығы нешеусіз және оның нешеуі бала?"),
+                              quick=self.q((f"Всего {a + k}, из них {ph.children(k)}", f"Барлығы {a + k}, оның ішінде {k} бала"), (f"Всего {k}, из них {ph.children(a)}", f"Барлығы {k}, оның ішінде {a} бала")))
+            if s.people is None:
+                s.pending = "people"
+                return self.r(self.t("Сколько вас будет всего, вместе с детьми?", "Балалармен бірге барлығы нешеу боласыздар?"), quick=self._people_chips())
+            s.pending, s.pending_data = "group", {}
+            return self.r(self.t(f"Сейчас записано: гостей {s.people}, из них детей {s.kids}. Убрать столько не получится. Сколько вас будет всего и сколько из них детей?",
+                                 f"Қазір жазылғаны: барлығы {s.people} адам, оның ішінде {s.kids} бала. Мұнша адамды алып тастау мүмкін емес. Барлығы нешеу боласыз және оның нешеуі бала?"))
         if it.group_options:
             a, b = it.group_options
             s.pending, s.pending_data = "group", {"options": [a, b]}
-            kids = f"{s.kids} " + ("ребёнок" if s.kids % 10 == 1 and s.kids % 100 != 11 else "ребёнка" if s.kids % 10 in (2, 3, 4) and s.kids % 100 not in (12, 13, 14) else "детей")
+            kids = ph.children(s.kids)
             return self.r(self.t(f"Уточню, чтобы не ошибиться с порциями: вас всего {a} вместе с детьми или {a} и ещё {kids}, то есть {b}?",
                                  f"Порциядан қателеспеу үшін нақтылайын: балалармен бірге барлығы {a} адамсыз ба, әлде {a} адам және тағы {s.kids} бала, яғни {b} ме?"),
                           quick=self.q((f"Всего {a}", f"Барлығы {a}"), (f"Всего {b}", f"Барлығы {b}")))
@@ -765,10 +909,13 @@ class Conversation:
             s.kids = it.kids
         if it.people:
             s.people = min(it.people, 500)
-            s.veg_guests = it.veg_guests or 0
+            s.veg_guests = it.veg_guests if it.veg_guests is not None else min(s.veg_guests, s.people)
             if it.kids is None and not asked and s.kids >= s.people:
                 s.kids = 0                                       # «только мне» после компании с детьми
             s.kids = min(s.kids, s.people)
+        elif it.group_conflict:
+            if it.group_options:
+                s.people, s.kids = None, 0
         elif it.group_options or it.group_partial and (s.people or 0) <= s.kids:
             s.people = None
         if it.budget:
@@ -827,6 +974,15 @@ class Conversation:
         return bool(r.allergies or r.exclude or {"vegetarian", "vegan"} & set(r.diets) or r.spice == "none")
 
     def _food(self, it: Intent) -> Reply:
+        before = self.s.people
+        lead, self.changed = self.changed, ""
+        reply = self._find_food(it, before)
+        if lead and self.s.pending not in {"group", "kids"}:
+            fixed = f" {self._limit_lead().strip()}" if not self.s.per_person and "корзин" not in reply["text"].lower() and "себет" not in reply["text"].lower() else ""
+            reply["text"] = lead + fixed + " " + reply["text"]
+        return reply
+
+    def _find_food(self, it: Intent, before: int | None) -> Reply:
         s, a = self.s, it.acts
         c = s.checkout                                           # «с доставкой по городу» сразу влияет на расчёт
         c.method, c.zone, c.payment = it.method or c.method or ("delivery" if it.zone else None), it.zone or c.zone, it.payment or c.payment
@@ -843,6 +999,8 @@ class Conversation:
         ask = self._group_question(it)
         if ask is not None:
             return ask
+        if s.cart and before and it.people and not (it.topic or it.lines or it.budget or it.time or it.method or a & {"cheaper", "pricier", "more"}):
+            return self._cart_after_change()                     # состав изменился, а заказ уже собран
         if it.topic or not it.people:
             s.focus = None
         if s.focus:
@@ -2417,12 +2575,15 @@ class Conversation:
             rests = list(dict.fromkeys(self.c.dishes[x].restaurant for x in o["lines"]))
             first = self.c.restaurants[rests[0]]
             q = self.p.quote(o["lines"], s.checkout.method, s.checkout.zone)
-            b = self._limit(o["lines"])
+            b, people = self._limit(o["lines"]), s.people
+            if o.get("addon"):                                   # добавка к корзине: остаток и курьер считаем по всему заказу
+                q = {**self.p.quote(self._plus(o["lines"]), s.checkout.method, s.checkout.zone), "subtotal": q["subtotal"]}
+                b, people = {**self._limit(self._plus(o["lines"])), "with_delivery": None}, o["addon"]
             st = self.av.status(rests[0], self.now)
             e = st["earliest_pickup"] if s.checkout.method == "pickup" else st["earliest_delivery"]
             out.append({"index": i, "restaurants": rests, "cuisine": ph.cuisine(first.cuisine, s.lang), "address": first.branches[0].address,
                         "lines": [{**self.dish_view(self.c.dishes[x]), "qty": n, "sum": self.c.dishes[x].price * n} for x, n in o["lines"].items()],
-                        "total": q["subtotal"], "budget": r.budget, "left": b["left"] if r.budget else None, "basis": b["basis"], "with_delivery": b["with_delivery"], "people": s.people, "quote": q,
+                        "total": q["subtotal"], "budget": r.budget, "left": b["left"] if r.budget else None, "basis": b["basis"], "with_delivery": b["with_delivery"], "people": people, "quote": q,
                         "service": self.rec.service(rests[0], Request(method=s.checkout.method), self.now), "earliest": ph.when(e, self.now, s.lang) if e else None})
         return {"type": "sets", "options": out}
 

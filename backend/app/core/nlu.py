@@ -39,6 +39,18 @@ _PART = re.compile(r"(?:из (?:них|нас)|из которых|включа�
 _PLUS = re.compile(r"(?:еще|плюс|\+|тагы|а также|кроме того|не считая|без учета|отдельно|косымша)\W*$")
 _AND = re.compile(r"\b(?:и|жане)\W*$")
 _RELATIVE = r"(?<!у )\b(муж|жен|мам|пап|бабушк|дедушк|брат|сестр|друг|подруг|свекров|тещ|тест|куйеу|айел|ана|аке)(?:а|ой|ем|ом|у|е|и|ы|ь|ю|ей|м|мен|сы)?\b"
+# «Придёт ещё один взрослый», «минус один ребёнок»: изменение на количество, а не новый состав
+_LESS = re.compile(r"\bминус\b|^\W*-(?=\s?\d{1,2} )|\bне (?:прид|приед|приш|буд|смож|смог|пойд|поед|ид[еу]т|участв)\w*|\bубер\w*|\bубра\w*|\bубав\w*|\bвыч[её]рк\w*|\bвычт\w*|\bисключ\w*|\bотказал\w*|\bотпал\w*|\bзаболел\w*|\bпередумал\w*"
+                   r"|\bуш(?:ел|ла|ли)\b|\bуйд\w*|\bуех\w*|\bуед\w*|\bвыбы\w*|\bкелмей\w*|\bкеле алма\w*|\bбармай\w*|\bболмайды\b|\bалып таста\w*|\bкет(?:ти|еди|тик)\b")
+_MORE = re.compile(r"\bеще\b|\bплюс\b|\+|\bдобав\w*|\bприбав\w*|\bприсоедин\w*|\bподойд\w*|\bподъед\w*|\bтагы\b|\bкосыл\w*|\bкос(?:ыныз|шы|ып|айык)?\b")
+_COME = re.compile(r"\bприд\w*|\bприед\w*|\bкелед\w*|\bкелип\b")                                                 # само по себе — изменение, только если названа одна подгруппа
+_PERSON_VERB = re.compile(r"\b(?:прид|приед|приш|присоедин|подойд|подъед|приход|прийти|приех|смож|смог|пойд|поед|будет|будут|участв|отказал|отпал|заболел|передумал|уш(?:ел|ла|ли)|уйд|уех|уед|выбы|косыл|келед|келмей|келип|келе|бармай|болмай|кет)\w*")
+_KID_ONE = r"(?:ребен(?:ок|ка)|малыш(?:а)?|сын(?:а)?|доч(?:ь|ка|ку|ери)|бала(?:ны|м|мыз)?|балам(?:ды)?)\b"
+_ADULT_ONE = r"(?:взросл(?:ый|ая|ого|ую)|ересек(?:ти|тин)?)\b"
+_KIDS_ALL = r"(?:дети|детей|ребята|балалар(?:ды|ым|ымыз)?)\b"
+_ADULTS_ALL = r"(?:взрослые|взрослых|ересектер(?:ди)?)\b"
+_CHANGE_FILL = set("""человек человека гость гостя гости наш наша наши мой моя мои нам там уже тоже пожалуйста нет да ой кстати теперь сегодня заказ заказа заказе будет будут прийти быть она они оба обе только
+нас меньше больше вегетарианец вегетарианца вегетарианцев веган вегана адам адамды кона конак конакты гостей один одна бириккен""".split())
 # Сумма на одного гостя: «на каждого до 3500», «әр адамға 3000 теңгеден», «3500/чел»
 _ONE_HEAD = r"на (?:одного|1) (?:человек\w*|гост\w*|персон\w*)|на одного|бир (?:адамга|кисиге)"
 _PER_HEAD = (r"(?:в расчете )?на (?:каждого|каждую|каждый|человека|персону|нос|брата|гостя|чел\b\.?)(?: из нас| человека| гостя)?|(?:с|для) (?:каждого|человека|носа)(?: из нас| человека)?|каждому(?: из нас)?|/ ?чел\w*\.?"
@@ -109,6 +121,11 @@ class Intent:
     people_add: int = 0                                    # «придут ещё двое»: прибавить к известному числу
     kids_add: int = 0
     kids_gone: bool = False                                # «без детей», «дети не придут»
+    change: dict[str, int] | None = None                   # изменение состава: {"kids": -1, "adults": 0, "any": 0, "veg": 0}
+    adults_gone: bool = False
+    group_only: str | None = None                          # названа одна подгруппа («детей будет трое»): kids | adults
+    group_firm: bool = False                               # это именно число («двое детей», «теперь трое»), а не рассказ о ком-то («один ребёнок не ест рыбу»)
+    group_conflict: bool = False                           # детей больше, чем гостей, или убрать столько нельзя
     group_options: list[int] = field(default_factory=list)  # «нас трое и двое детей»: трое всего или пятеро
     kids_unknown: bool = False                             # «на пятерых с детьми»: сколько детей, не сказано
     group_partial: bool = False                            # известно число детей, но не общий размер («семья с двумя детьми»)
@@ -136,7 +153,7 @@ class Intent:
 
     @property
     def constraint(self) -> bool:
-        return bool(self.people or self.kids or self.people_add or self.kids_gone or self.budget or self.spice or self.exclude or self.allergies or self.diets)
+        return bool(self.people or self.kids or self.people_add or self.kids_gone or self.change or self.group_conflict or self.budget or self.spice or self.exclude or self.allergies or self.diets)
 
 
 ACTS: dict[str, str] = {
@@ -334,6 +351,7 @@ class Nlu:
         work = self._logistics(it, work)
         work = self._time(it, work, pending)
         work = self._per_head(it, work)
+        work = self._changes(it, work)
         work = re.sub(r"\bв том числе\b|\bвключая\b|\bостальн\w*", " ", self._people(it, work, bare, pending))
         work = self._budget(it, work, bare, pending)
         if "price_override" in it.acts and "бюджет" not in text:
@@ -345,9 +363,13 @@ class Nlu:
         # Блюда заказа ищем во фразе без ограничений и времени: «без мяса» и «к 14:45» — не названия
         scratch = Intent(raw=raw, text=text, people=it.people, acts=set(it.acts))
         # «2 ребёнка, плов»: группы гостей тоже не блюда
-        it.order_text = re.sub(rf"\b{_Q}{_LINK}(?:{_CHILD}|{_ADULT})|\bв том числе\b|\bвключая\b", " , ", self._time(scratch, self._restrictions(scratch, self._per_head(scratch, clean)), pending))
+        it.order_text = re.sub(rf"\b{_Q}{_LINK}(?:{_CHILD}|{_ADULT})|\bв том числе\b|\bвключая\b", " , ", self._time(scratch, self._restrictions(scratch, self._changes(scratch, self._per_head(scratch, clean))), pending))
+        if it.change or it.group_only and not it.tags:      # «убери одного ребёнка» — это не правка блюд и не выбор варианта
+            it.acts -= {"add", "remove", "replace", "clear", "more", "cheaper", "take"}
         self._lines(it)
         self._option(it, bare, pending)
+        if it.change:
+            it.option = None
         return it
 
     def _lift(self, it: Intent, t: str) -> str:
@@ -518,6 +540,105 @@ class Nlu:
         w = w.strip()
         return next((n for rx, n in _COUNT if re.fullmatch(rx, w)), None) or _num(w)
 
+    def _amounts(self, clause: str) -> tuple[dict[str, int], str]:
+        """Сколько детей, взрослых и просто людей названо в части фразы и что в ней осталось."""
+        got = {"kids": 0, "adults": 0, "any": 0, "veg": 0}
+        rest = re.sub(r"\bиз (?=дет|взросл|гост|нас\b|них\b)", " ", re.sub(r"^\s*-(?=\s?\d)", " ", clause))
+        rest = re.sub(r"\b(?:оба|обе)\b", "двое", rest)
+
+        def take(rx: str, key: str, one: bool = False) -> None:
+            nonlocal rest
+            for m in re.finditer(rx, rest):
+                n = 1 if one else self._count(m[1])
+                if n and not (m[0].startswith("он ")):
+                    got[key] += n
+                    rest = rest[: m.start()] + "\0" * (m.end() - m.start()) + rest[m.end():]
+        take(rf"(?<![\d-])\b({_Q}){_LINK}(?:{_CHILD}|{_KID_ONE})", "kids")
+        take(rf"(?<![\d-])\b({_Q}){_LINK}{_ADULT}", "adults")
+        take(rf"\b({_Q}) (?:вегетариан|веган)\w*", "veg")
+        take(rf"\b{_KID_ONE}", "kids", True)
+        take(rf"\b{_ADULT_ONE}", "adults", True)
+        take(r"\b(?:вегетарианец|вегетарианца|вегетарианка|веган)\b", "veg", True)
+        if _PERSON_VERB.search(rest):                              # «муж не придёт», «приедет ещё подруга»; «добавь мужу плов» сюда не попадёт
+            take(_RELATIVE, "adults", True)
+        named = sum(got.values())
+        for m in re.finditer(rf"(?<![\d-])\b({_Q})(?: ?(?:{_PPL}|гость\b|конак\w*)|(?=\W*(?:$|\0|нас\b|них\b|не\b|еще\b|больше|меньше|прид|приед|подойд|присоед|отказ|заболел|кел|кос|кет)))", rest):
+            n, collective = self._count(m[1]), m[1] not in NUM_WORDS and not m[1].isdigit()
+            if n and (collective or re.search(rf"{_PPL}|гость|конак", m[0]) or _PERSON_VERB.search(rest)):
+                got["any"] += n if n != named else 0               # «не придут двое: взрослый и ребёнок»
+                rest = rest[: m.start()] + "\0" * (m.end() - m.start()) + rest[m.end():]
+        return got, rest
+
+    def _changes(self, it: Intent, t: str) -> str:
+        """Уточнения состава относительно уже известного: кто присоединился и кто не придёт. Каждую часть фразы разбираем отдельно."""
+        t = re.sub(rf"(?<!не )\b(больше|меньше) (на (?:{_Q}|одного))\b(?! ?(?:порци|тенге|тг|тыс))", r"\2 \1", t)      # «нас стало больше на двоих»
+        parts = re.split(r"([,.;!?:]|\b(?:но|зато|однако|бирак)\b|(?<=\w)\s+(?=(?:плюс|минус)\b))", t)
+        cut = []
+        for i, part in enumerate(parts):                           # «нас двое и ещё двое детей»: до «ещё» — исходный состав
+            j = None if i % 2 or _LESS.search(part) else re.search(r"\b(?:еще|тагы)\b|\+", part)
+            if j and (self._total(part[: j.start()], "", None)[0] is not None or sum(self._amounts(part[: j.start()])[0].values())):
+                cut += [part[: j.start()], "", part[j.start():]]
+            else:
+                cut.append(part)
+        parts = cut
+        total = {"kids": 0, "adults": 0, "any": 0, "veg": 0}
+        kept, sign, found, gone, last = [], 0, False, False, 0
+        for i, part in enumerate(parts):
+            if i % 2 or not part.strip():
+                kept.append(part)
+                continue
+            by = re.search(rf"\bна ({_Q}|одного)\b.{{0,18}}\b(больше|меньше)\b", part)
+            less, more = bool(_LESS.search(part)), bool(_MORE.search(part))
+            got, rest = self._amounts(part)
+            n = sum(got.values())
+            if by and (k := self._count(by[1]) or 1):              # «детей на одного меньше»
+                sign, less, more = (1 if by[2] == "больше" else -1), by[2] == "меньше", by[2] == "больше"
+                key = "kids" if re.search(rf"\b(?:{_CHILD}|{_KID_ONE})", part) else "adults" if re.search(rf"\b{_ADULT}", part) else "any"
+                got, n, rest = {**dict.fromkeys(got, 0), key: k}, k, re.sub(rf"\b(?:{_CHILD}|{_ADULT}|{_Q}|одного|на)\b", " ", part)
+            elif less:
+                sign = -1
+            elif more or _COME.search(part) and n and not got["any"] and (got["kids"] == 0) != (got["adults"] == 0) and not re.search(r"\b(?:нас|всего|мы|биз|барлыг\w*)\b", part):
+                sign = 1
+            elif not (sign and last == i - 2 and n and not [w for w in tokens(rest.replace("\0", " ")) if w not in {"и", "жане", "мен"}]):
+                kept.append(part)                                  # часть без признака изменения; «взрослый и ребёнок» после «не придут двое:» наследует знак
+                continue
+            whole = less and n == 0 and (re.search(rf"\b{_KIDS_ALL}", part) or re.search(rf"\b{_ADULTS_ALL}", part))
+            words = [w for w in tokens(re.sub(r"\0+", " ", rest)) if not (_LESS.search(w) or _MORE.search(w) or _COME.search(w) or _PERSON_VERB.search(w) or w in _CHANGE_FILL or w in STOP or w.isdigit())]
+            food = any(re.search(x[3], part) for x in FOOD_TAGS.values()) or re.search(r"\bпорци|\bблюд|\bменю\b|\bмяс\w*|\bест(?:ь)?\b|\bнабор|\bсоус", part)
+            if whole and not food:
+                if re.search(rf"\b{_KIDS_ALL}", part):
+                    it.kids_gone = True
+                else:
+                    it.adults_gone = True
+                kept.append(" ")
+                found, last = True, i
+                continue
+            person = _PERSON_VERB.search(part) or by
+            if not n or food or not person and (words or re.search(r"\b(?:для|у|мне|нам)\b", part)):
+                kept.append(part)
+                sign = 0
+                continue
+            if not (less or more or by) and last == i - 2 and abs(total["any"]) == n:
+                total["any"] = 0                                   # «двое не придут: взрослый и ребёнок» — расшифровка, а не ещё двое
+            for key in total:
+                total[key] += sign * got[key]
+            kept.append(" ")
+            found, last, gone = True, i, gone or sign < 0
+        if not found:
+            return t
+        rest = "".join(kept)
+        # «нас двое и ещё двое детей», «мы с женой и ещё ребёнок»: это перечисление, исходного состава ещё не было
+        base, place, _ = self._total(rest, "", None)
+        summed = bool(re.search(r"\b(?:всего|итого|теперь|барлыг\w*|жалпы|енди)\b", rest))
+        others = self._amounts(rest)[0]
+        listed = others["kids"] + others["adults"] > 0 or re.search(COUPLE, t) or re.search(r"\b(?:я|мы) (?:и|с)\b", rest)
+        if not gone and not it.kids_gone and not it.adults_gone and (base is not None and not summed or base is None and listed):
+            return t
+        if it.kids_gone and base is not None and not any(total.values()):
+            return rest                                            # «нас четверо, дети не придут»
+        it.change = total
+        return re.sub(r"^[\s,.;:!?]+$", " ", rest)
+
     def _people(self, it: Intent, t: str, bare: str, pending: str | None) -> str:
         """Сначала подгруппы (взрослые, дети), потом общее число. Если общее число названо, дети — его часть;
         если названы только группы, складываем. Неоднозначную связь не угадываем: об этом спросит диалог."""
@@ -528,13 +649,25 @@ class Nlu:
         if m := re.search(rf"\bна ({_Q}|одного)(?: человек\w*| гост\w*)? (больше|меньше)\b", t):
             it.people_add = (self._count(m[1]) or 1) * (1 if m[2] == "больше" else -1)
             return t[: m.start()] + " " + t[m.end():]
-        if re.search(r"\bбез детей\b|\bдет\w+ не (?:буд|прид|прие)\w*|\bбалалар\w* (?:келмейди|болмайды)|\bбаласыз\b", t):
+        if re.search(r"\bбез детей\b|\b(?:только|одни|тек) (?:взрослые|ересектер)\b|\bдет\w+ не (?:буд|прид|прие)\w*|\bбалалар\w* (?:келмейди|болмайды)|\bбаласыз\b", t):
             it.kids_gone = True
-            t = re.sub(r"\bбез детей\b|\bдет\w+ не \w+|\bбалалар\w* (?:келмейди|болмайды)|\bбаласыз\b", " ", t)
+            t = re.sub(r"\bбез детей\b|\b(?:только|одни|тек) (?:взрослые|ересектер)\b|\bдет\w+ не \w+|\bбалалар\w* (?:келмейди|болмайды)|\bбаласыз\b", " ", t)
+
+        # «вместо двоих детей будет один», «детей не двое, а трое»: названо новое число подгруппы
+        if m := re.search(rf"\bвместо {_Q}\W+({_CHILD}|{_ADULT})\W*(?:будет|прид\w*)?\W*({_Q})\b|\bне {_Q}\b[^а-я]*(?:{_CHILD}|{_ADULT})?\W*а ({_Q})\b", t):
+            n, kind = self._count(m[2] or m[3]), re.search(rf"\b(?:({_CHILD})|{_ADULT})", t)
+            if n and kind:
+                it.group_only, it.group_firm = "kids" if kind[1] else "adults", True
+                it.people = n
+                it.kids = n if kind[1] else None
+                return self._drop_children(t[: m.start()] + " " + t[m.end():])
+            if n:
+                it.people = n
+                return t[: m.start()] + " " + t[m.end():]
 
         def groups(kind: str) -> tuple[int | None, re.Match | None, str]:
             found, first, text = None, None, t
-            for m in re.finditer(rf"\b{kind}\s*[:-]?\s*({_Q})(?=\s*(?:$|[,.!?;\0]|и\b|до\b|бюджет|жане\b))", t):      # «детей двое, взрослых двое»
+            for m in re.finditer(rf"\b{kind}\s*[:-]?\s*({_Q})(?=\s*(?:$|[,.!?;\0]|и\b|до\b|бюджет|жане\b))", t.replace(" будет ", "       ").replace(" теперь ", "        ").replace(" станет ", "        ").replace(" саны ", "      ")):      # «детей двое, взрослых двое»
                 if not re.search(rf"\b{_Q}{_LINK}$", t[: m.start()]) and (n := self._count(m[1])):
                     found, first = (found or 0) + n, first or m
                     text = text[: m.start()] + "\0" * (m.end() - m.start()) + text[m.end():]
@@ -549,6 +682,10 @@ class Nlu:
                     text = text[: m.start()] + "\0" * (m.end() - m.start()) + text[m.end():]
             return found, first, text
 
+        it.group_firm = bool(re.search(r"\b(?:будет|теперь|стан[еу]т|стал[оа]?|вместо|всего|точнее|на самом деле|осталось|останется|остались|енди|болады|саны|барлыг\w*)\b", t))
+        if not it.group_firm:                                      # отдельная часть фразы, в которой кроме группы ничего нет
+            it.group_firm = any(sum(g.values()) and not [w for w in tokens(re.sub(r"\0+", " ", left)) if w not in _CHANGE_FILL and w not in STOP] and not re.search(r"\bбез\b|\bне\b|\bхоч|\bлюб|\bнужн|\bесть\b", left)
+                                for part in re.split(r"[,.;!?:]", t) for g, left in [self._amounts(part)])
         kids, at, t = groups(_CHILD)
         adults, _, t = groups(_ADULT)
         if kids is None and (m := re.search(rf"\b({_Q}) (?:порци\w* )?детск\w*(?: порци\w*)?(?=\W*(?:$|[,.!?;]))", t)):      # «из них две порции детские»
@@ -561,7 +698,7 @@ class Nlu:
 
         add = re.search(rf"(?:\bеще|\bплюс|\+|\bтагы) ?({_Q})(?: {_PPL}|(?=\W*(?:$|[,.!?;]|гост|подойд|прид|косыл|келед)))", t)
         total, place, rest = self._total(t.replace("\0", "_"), bare, pending)
-        if add and self._count(add[1]) and (add[1] not in NUM_WORDS and not add[1].isdigit() or re.search(_PPL, add[0]) or re.search(r"\b(?:подойд|прид|присоед|добав|косыл|келед)\w*", t)):
+        if add and self._count(add[1]) and (add[1] not in NUM_WORDS and not add[1].isdigit() or re.search(_PPL, add[0]) or re.search(r"\b(?:подойд|прид|присоед|косыл|келед)\w*", t)):
             outside = self._total((t[: add.start()] + " , " + t[add.end():]).replace("\0", "_"), "", None)
             if outside[0] is None and not kids and not adults:      # «придут ещё двое»
                 it.people_add = self._count(add[1])
@@ -585,6 +722,8 @@ class Nlu:
                     it.kids, it.group_partial = kids, True
                     return t.replace("\0", " ")
                 it.people, it.kids = base + (n_kids or 0), n_kids or 0
+                if adults and not n_kids and not re.search(r"\bтолько\b|\bодни\b|\bгана\b|\bбез дет", t):
+                    it.group_only = "adults"                       # детей не упомянули: если они уже были, диалог их сохранит
                 t = re.sub(COUPLE, " ", t)
                 return self._drop_children(t)
             if kids:
@@ -593,6 +732,8 @@ class Nlu:
                     it.people_add = it.kids_add = kids
                 elif alone:
                     it.people = it.kids = kids
+                    if not re.search(r"\bтолько\b|\bодни\b|\bгана\b|\b(?:на|для)\W*$", before):
+                        it.group_only = "kids"
                 else:
                     it.kids, it.group_partial = kids, True
                 return t.replace("\0", " ")
@@ -615,10 +756,12 @@ class Nlu:
             between = re.sub(r"\bжане\b", " ", before[place[1]:]) if after else ""
             named = len(relatives) + (1 if re.search(r"\b(?:я|мен)\b", t) else 0)      # «нас четверо: я, муж и двое детей»
             solo = total == 1 and bool(re.search(SOLO, bare))
-            if after and _PART.search(before):
-                it.people = max(total, n_kids)
-            elif solo or after and _PLUS.search(before) or n_kids > total:
+            if solo or after and _PLUS.search(before):
                 it.people = total + n_kids
+            elif n_kids > total:                                   # «нас 4, из них 5 детей»: не угадываем, спросит диалог
+                it.people, it.group_options, it.group_conflict = None, [total, n_kids], True
+            elif after and _PART.search(before):
+                it.people = total
             elif named and named + n_kids == total:
                 it.people = total
             elif after and (_AND.search(before) and not re.search(r"[а-я]{4,}", between) or n_kids == total and kids and not re.search(r"\bвсего\b|\bбарлыг", t)):

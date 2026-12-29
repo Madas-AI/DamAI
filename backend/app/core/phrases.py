@@ -29,6 +29,10 @@ def portions(n: int) -> str:
     return f"{n} " + ("порцию" if n % 10 == 1 and n % 100 != 11 else "порции" if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else "порций")
 
 
+def children(n: int) -> str:
+    return f"{n} " + ("ребёнок" if n % 10 == 1 and n % 100 != 11 else "ребёнка" if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else "детей")
+
+
 def cuisine(text: str, lang: str) -> str:
     return CUISINE_KK.get(text, text) if lang == "kk" else text
 

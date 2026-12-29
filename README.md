@@ -89,7 +89,7 @@ e2e                    тесты интерфейса и скриншоты
 docs                   скриншоты и результаты тестов
 ```
 
-Подробнее: [ARCHITECTURE.md](ARCHITECTURE.md), [DATA_AUDIT.md](DATA_AUDIT.md), [PHASE1_REPORT.md](PHASE1_REPORT.md), [PHASE11_REPORT.md](PHASE11_REPORT.md), [PHASE12_REPORT.md](PHASE12_REPORT.md).
+Подробнее: [ARCHITECTURE.md](ARCHITECTURE.md), [DATA_AUDIT.md](DATA_AUDIT.md), [PHASE1_REPORT.md](PHASE1_REPORT.md), [PHASE11_REPORT.md](PHASE11_REPORT.md), [PHASE12_REPORT.md](PHASE12_REPORT.md), [PHASE121_REPORT.md](PHASE121_REPORT.md).
 
 ## Источники и библиотеки
 
